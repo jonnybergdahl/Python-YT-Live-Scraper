@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "yt-live-scraper"
-version = "1.8.0"
+version = "1.8.1"
 description = "Scrape YouTube channels for live and upcoming stream events"
 readme = "README.md"
 license = {text = "MIT"}
@@ -43,3 +43,8 @@ yt-live-scraper = "yt_live_scraper.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+markers = [
+    "integration: hits real external services (deselect with -m 'not integration')",
+]

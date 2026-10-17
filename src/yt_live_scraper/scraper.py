@@ -16,6 +16,18 @@ from urllib3.util.retry import Retry
 _YTINITIALDDATA_RE = re.compile(r"var\s+ytInitialData\s*=\s*")
 _YTPLAYERRESPONSE_RE = re.compile(r"var\s+ytInitialPlayerResponse\s*=\s*")
 
+# Matches metadataPart texts that are NOT subscriber counts (video/view counts,
+# join dates) so that non-English subscriber strings can be identified by
+# exclusion rather than by keyword.
+_NON_SUBSCRIBER_RE = re.compile(
+    r"\bvid[eé]o|\bview|\bjoined|\bgick med|\bbeigetreten|\brejoint",
+    re.IGNORECASE,
+)
+
+# Extracts the leading numeric part and optional K/M/B/T suffix from a
+# locale-formatted subscriber count string.
+_SUBSCRIBER_NUM_RE = re.compile(r"^([\d][\d\s.,]*)([KMBTkmbt])?", re.IGNORECASE)
+
 # A small pool of realistic, current desktop browser User-Agent strings. One
 # is picked at random per request so the scraper does not present a single
 # static fingerprint on every call.
@@ -144,6 +156,44 @@ class UpcomingStream:
             return False
 
 
+def _parse_subscriber_count(text: str) -> int | None:
+    """Parse a locale-formatted subscriber count string to an integer.
+
+    Handles abbreviated forms (``"289K"``, ``"1.2M"``), English long-form
+    (``"289,000 subscribers"``), and locale-specific formats such as Swedish
+    (``"289 000 prenumeranter"`` — space as thousand separator) and German
+    (``"289.000 Abonnenten"`` — dot as thousand separator).
+
+    :param text: Raw subscriber count string from YouTube.
+    :returns: Subscriber count as an integer, or ``None`` if it cannot be parsed.
+    """
+    m = _SUBSCRIBER_NUM_RE.match(text.strip())
+    if not m:
+        return None
+    num_str = m.group(1).strip()
+    suffix = (m.group(2) or "").upper()
+
+    # Determine the thousand-separator style and normalise to a bare number.
+    if " " in num_str:
+        # Swedish-style space separator: "289 000" → "289000"
+        num_str = num_str.replace(" ", "")
+    elif re.search(r"\.\d{3}(?:[^\d]|$)", num_str):
+        # German-style dot separator: "289.000" → "289000"
+        num_str = num_str.replace(".", "")
+    elif "," in num_str and re.search(r",\d{3}(?:[^\d]|$)", num_str):
+        # English-style comma separator: "289,000" → "289000"
+        num_str = num_str.replace(",", "")
+    # Remaining case: bare decimal like "1.2" (used before K/M/B suffix)
+
+    try:
+        value = float(num_str)
+    except ValueError:
+        return None
+
+    multipliers = {"K": 1_000, "M": 1_000_000, "B": 1_000_000_000, "T": 1_000_000_000_000}
+    return int(value * multipliers.get(suffix, 1))
+
+
 @dataclass
 class ChannelInfo:
     """Basic metadata for a YouTube channel.
@@ -151,14 +201,14 @@ class ChannelInfo:
     :param name: Channel display name.
     :param channel_id: YouTube channel ID.
     :param thumbnail_url: URL of the channel's avatar image.
-    :param subscriber_count: Subscriber count as a human-readable string (e.g. ``"1.2M"``),
-                             or ``""`` if unavailable.
+    :param subscriber_count: Subscriber count as an integer, or ``None`` if
+                             unavailable (e.g. hidden subscriber count).
     """
 
     name: str
     channel_id: str
     thumbnail_url: str
-    subscriber_count: str = ""
+    subscriber_count: int | None = None
 
 
 def get_channel(channel_handle: str, *, timeout: float = 10) -> str | None:
@@ -189,12 +239,12 @@ def get_channel_info(
         if resp.status_code != 200:
             return None
         data = _extract_yt_initial_data(resp.text)
-        name, channel_id, thumbnail_url, subscriber_count = _parse_channel_info(data)
+        name, channel_id, thumbnail_url, sub_text = _parse_channel_info(data)
         return ChannelInfo(
             name=name,
             channel_id=channel_id,
             thumbnail_url=thumbnail_url,
-            subscriber_count=subscriber_count,
+            subscriber_count=_parse_subscriber_count(sub_text) if sub_text else None,
         )
     except (requests.RequestException, ValueError):
         return None
@@ -271,6 +321,16 @@ def _parse_channel_info(data: dict) -> tuple[str, str, str, str]:
             for part in row.get("metadataParts", []):
                 text = part.get("text", {}).get("content", "")
                 if "subscriber" in text.lower():
+                    subscriber_count = text
+                    break
+                # Non-English locales use locale-specific words (e.g. "prenumeranter",
+                # "Abonnenten"). Identify the subscriber count by finding a numeric
+                # text that is not a video/view count or join date.
+                if (
+                    text
+                    and text[0].isdigit()
+                    and not _NON_SUBSCRIBER_RE.search(text)
+                ):
                     subscriber_count = text
                     break
             if subscriber_count:

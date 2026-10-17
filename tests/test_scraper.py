@@ -10,6 +10,7 @@ import pytest
 import requests
 
 from yt_live_scraper.scraper import (
+    ChannelInfo,
     StreamLiveStatus,
     UpcomingStream,
     clear_caches,
@@ -23,7 +24,9 @@ from yt_live_scraper.scraper import (
     _get_overlay_style,
     _parse_channel_info,
     _parse_stream,
+    _parse_subscriber_count,
     get_channel,
+    get_channel_info,
     get_upcoming_streams,
     is_stream_live,
 )
@@ -210,6 +213,103 @@ class TestFindStreamsTab:
 # _parse_channel_info
 # ---------------------------------------------------------------------------
 
+def _make_yt_data_with_c4_subscriber(sub_text: str | None = None, sub_runs: list | None = None) -> dict:
+    """Build minimal ytInitialData with a c4TabbedHeaderRenderer subscriber count."""
+    sub_count_text: dict = {}
+    if sub_text is not None:
+        sub_count_text["simpleText"] = sub_text
+    if sub_runs is not None:
+        sub_count_text["runs"] = sub_runs
+    return {
+        "metadata": {
+            "channelMetadataRenderer": {
+                "title": "TestChannel",
+                "externalId": "UC123",
+                "avatar": {"thumbnails": [{"url": "https://thumb"}]},
+            }
+        },
+        "header": {
+            "c4TabbedHeaderRenderer": {
+                "subscriberCountText": sub_count_text,
+            }
+        },
+    }
+
+
+def _make_yt_data_with_page_header_subscriber(sub_text: str) -> dict:
+    """Build minimal ytInitialData with a pageHeaderRenderer subscriber count.
+
+    This is the newer YouTube layout that returns locale-formatted strings such as
+    '289 000 prenumeranter' (Swedish), '289.000 Abonnenten' (German), or
+    '289K subscribers' (English).
+    """
+    return {
+        "metadata": {
+            "channelMetadataRenderer": {
+                "title": "TestChannel",
+                "externalId": "UC123",
+                "avatar": {"thumbnails": [{"url": "https://thumb"}]},
+            }
+        },
+        "header": {
+            "pageHeaderRenderer": {
+                "content": {
+                    "pageHeaderViewModel": {
+                        "metadata": {
+                            "contentMetadataViewModel": {
+                                "metadataRows": [
+                                    {
+                                        "metadataParts": [
+                                            {"text": {"content": sub_text}}
+                                        ]
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# _parse_subscriber_count
+# ---------------------------------------------------------------------------
+
+class TestParseSubscriberCount:
+    def test_abbreviated_k(self):
+        assert _parse_subscriber_count("289K subscribers") == 289_000
+
+    def test_abbreviated_k_decimal(self):
+        assert _parse_subscriber_count("1.23K subscribers") == 1_230
+
+    def test_abbreviated_m(self):
+        assert _parse_subscriber_count("1.2M subscribers") == 1_200_000
+
+    def test_abbreviated_b(self):
+        assert _parse_subscriber_count("2B subscribers") == 2_000_000_000
+
+    def test_english_comma_thousands(self):
+        assert _parse_subscriber_count("289,000 subscribers") == 289_000
+
+    def test_swedish_space_thousands(self):
+        # @paulhibbert in Swedish locale
+        assert _parse_subscriber_count("289 000 prenumeranter") == 289_000
+
+    def test_german_dot_thousands(self):
+        assert _parse_subscriber_count("289.000 Abonnenten") == 289_000
+
+    def test_plain_integer(self):
+        assert _parse_subscriber_count("42 subscribers") == 42
+
+    def test_returns_none_for_empty(self):
+        assert _parse_subscriber_count("") is None
+
+    def test_returns_none_for_non_numeric(self):
+        assert _parse_subscriber_count("No subscribers yet") is None
+
+
 class TestParseChannelInfo:
     def test_extracts_name_id_and_thumbnail(self):
         data = _make_yt_data(
@@ -217,16 +317,201 @@ class TestParseChannelInfo:
             channel_id="UC_CHANNEL_ID",
             channel_thumbnail_url="https://yt3.googleusercontent.com/thumb",
         )
-        name, channel_id, thumb = _parse_channel_info(data)
+        name, channel_id, thumb, subscriber_count = _parse_channel_info(data)
         assert name == "My Channel"
         assert channel_id == "UC_CHANNEL_ID"
         assert thumb == "https://yt3.googleusercontent.com/thumb"
+        assert subscriber_count == ""
 
     def test_returns_defaults_for_missing(self):
-        name, channel_id, thumb = _parse_channel_info({})
+        name, channel_id, thumb, subscriber_count = _parse_channel_info({})
         assert name == "Unknown"
         assert channel_id == ""
         assert thumb == ""
+        assert subscriber_count == ""
+
+    # --- Classic c4TabbedHeaderRenderer layout ---
+
+    def test_classic_layout_simpletext(self):
+        # e.g. @jonnybergdahl returning "1.23K subscribers"
+        data = _make_yt_data_with_c4_subscriber(sub_text="1.23K subscribers")
+        _, _, _, sub = _parse_channel_info(data)
+        assert sub == "1.23K subscribers"
+
+    def test_classic_layout_runs(self):
+        # simpleText absent; subscriber count split across runs
+        runs = [{"text": "42K"}, {"text": " subscribers"}]
+        data = _make_yt_data_with_c4_subscriber(sub_runs=runs)
+        _, _, _, sub = _parse_channel_info(data)
+        assert sub == "42K subscribers"
+
+    def test_classic_layout_empty_subscribercounttext(self):
+        data = _make_yt_data_with_c4_subscriber()
+        _, _, _, sub = _parse_channel_info(data)
+        assert sub == ""
+
+    # --- Newer pageHeaderRenderer layout ---
+
+    def test_new_layout_english(self):
+        # e.g. @jonny_beeee — abbreviated English format
+        data = _make_yt_data_with_page_header_subscriber("289K subscribers")
+        _, _, _, sub = _parse_channel_info(data)
+        assert sub == "289K subscribers"
+
+    def test_new_layout_swedish(self):
+        # e.g. @paulhibbert as seen in Swedish locale: full number with space separator
+        data = _make_yt_data_with_page_header_subscriber("289 000 prenumeranter")
+        _, _, _, sub = _parse_channel_info(data)
+        assert sub == "289 000 prenumeranter"
+
+    def test_new_layout_german(self):
+        # German locale: dot as thousand separator, "Abonnenten"
+        data = _make_yt_data_with_page_header_subscriber("289.000 Abonnenten")
+        _, _, _, sub = _parse_channel_info(data)
+        assert sub == "289.000 Abonnenten"
+
+    def test_new_layout_non_subscriber_part_skipped(self):
+        # A metadataPart that doesn't contain "subscriber" should be ignored
+        data = {
+            "metadata": {
+                "channelMetadataRenderer": {
+                    "title": "TestChannel",
+                    "externalId": "UC123",
+                    "avatar": {"thumbnails": [{"url": "https://thumb"}]},
+                }
+            },
+            "header": {
+                "pageHeaderRenderer": {
+                    "content": {
+                        "pageHeaderViewModel": {
+                            "metadata": {
+                                "contentMetadataViewModel": {
+                                    "metadataRows": [
+                                        {
+                                            "metadataParts": [
+                                                {"text": {"content": "2 134 videos"}},
+                                                {"text": {"content": "289 000 prenumeranter"}},
+                                            ]
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        _, _, _, sub = _parse_channel_info(data)
+        assert sub == "289 000 prenumeranter"
+
+    def test_new_layout_no_matching_part_returns_empty(self):
+        data = _make_yt_data_with_page_header_subscriber("2 134 videos")
+        _, _, _, sub = _parse_channel_info(data)
+        assert sub == ""
+
+    # --- c4 takes precedence over pageHeaderRenderer ---
+
+    def test_c4_takes_precedence_over_page_header(self):
+        data = _make_yt_data_with_c4_subscriber(sub_text="1.2M subscribers")
+        # Inject a pageHeaderRenderer too — c4 should win
+        data["header"]["pageHeaderRenderer"] = {
+            "content": {
+                "pageHeaderViewModel": {
+                    "metadata": {
+                        "contentMetadataViewModel": {
+                            "metadataRows": [
+                                {"metadataParts": [{"text": {"content": "999K subscribers"}}]}
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+        _, _, _, sub = _parse_channel_info(data)
+        assert sub == "1.2M subscribers"
+
+
+# ---------------------------------------------------------------------------
+# get_channel_info
+# ---------------------------------------------------------------------------
+
+class TestGetChannelInfo:
+    def _patch_get(self, yt_data: dict, status_code: int = 200):
+        html = _wrap_as_html(yt_data)
+        return patch(
+            "yt_live_scraper.scraper._http_get",
+            return_value=_FakeResponse(html, status_code),
+        )
+
+    def test_returns_channel_info(self):
+        data = _make_yt_data(
+            channel_name="Jonny Bergdahl",
+            channel_id="UC_JONNY",
+            channel_thumbnail_url="https://yt3.googleusercontent.com/jonny",
+        )
+        with self._patch_get(data):
+            info = get_channel_info("jonnybergdahl")
+        assert isinstance(info, ChannelInfo)
+        assert info.name == "Jonny Bergdahl"
+        assert info.channel_id == "UC_JONNY"
+        assert info.thumbnail_url == "https://yt3.googleusercontent.com/jonny"
+
+    @pytest.mark.integration
+    def test_real_jonnybergdahl_subscriber_count(self):
+        info = get_channel_info("jonnybergdahl")
+        assert info is not None
+        assert isinstance(info.subscriber_count, int)
+        assert info.subscriber_count > 50000
+
+    @pytest.mark.integration
+    def test_real_paulhibbert_subscriber_count(self):
+        info = get_channel_info("paulhibbert")
+        assert info is not None
+        assert isinstance(info.subscriber_count, int)
+        assert info.subscriber_count > 200000
+
+    @pytest.mark.integration
+    def test_real_jonny_beeee_subscriber_count(self):
+        info = get_channel_info("jonny_beeee")
+        assert info is not None
+        assert isinstance(info.subscriber_count, int)
+        assert info.subscriber_count > 70
+
+    def test_returns_none_subscriber_count_when_unavailable(self):
+        data = _make_yt_data()
+        with self._patch_get(data):
+            info = get_channel_info("anychannel")
+        assert info is not None
+        assert info.subscriber_count is None
+
+    def test_returns_none_on_404(self):
+        with self._patch_get({}, status_code=404):
+            assert get_channel_info("nonexistent") is None
+
+    def test_returns_none_on_exception(self):
+        with patch(
+            "yt_live_scraper.scraper._http_get",
+            side_effect=requests.RequestException(),
+        ):
+            assert get_channel_info("errorchannel") is None
+
+    def test_returns_none_on_invalid_html(self):
+        with patch(
+            "yt_live_scraper.scraper._http_get",
+            return_value=_FakeResponse("<html>no data</html>", status_code=200),
+        ):
+            assert get_channel_info("nodatachannel") is None
+
+    def test_strips_at_from_handle(self):
+        data = _make_yt_data(channel_name="Paul Hibbert")
+        html = _wrap_as_html(data)
+        with patch(
+            "yt_live_scraper.scraper._http_get",
+            return_value=_FakeResponse(html),
+        ) as mock_get:
+            get_channel_info("@paulhibbert")
+        url = mock_get.call_args[0][0]
+        assert "https://www.youtube.com/@paulhibbert" == url
 
 
 # ---------------------------------------------------------------------------
