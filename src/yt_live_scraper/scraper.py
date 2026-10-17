@@ -151,11 +151,14 @@ class ChannelInfo:
     :param name: Channel display name.
     :param channel_id: YouTube channel ID.
     :param thumbnail_url: URL of the channel's avatar image.
+    :param subscriber_count: Subscriber count as a human-readable string (e.g. ``"1.2M"``),
+                             or ``""`` if unavailable.
     """
 
     name: str
     channel_id: str
     thumbnail_url: str
+    subscriber_count: str = ""
 
 
 def get_channel(channel_handle: str, *, timeout: float = 10) -> str | None:
@@ -186,11 +189,12 @@ def get_channel_info(
         if resp.status_code != 200:
             return None
         data = _extract_yt_initial_data(resp.text)
-        name, channel_id, thumbnail_url = _parse_channel_info(data)
+        name, channel_id, thumbnail_url, subscriber_count = _parse_channel_info(data)
         return ChannelInfo(
             name=name,
             channel_id=channel_id,
             thumbnail_url=thumbnail_url,
+            subscriber_count=subscriber_count,
         )
     except (requests.RequestException, ValueError):
         return None
@@ -229,19 +233,50 @@ def _find_streams_tab(data: dict) -> dict | None:
     return None
 
 
-def _parse_channel_info(data: dict) -> tuple[str, str, str]:
-    """Extract the channel name, ID and avatar thumbnail URL.
+def _parse_channel_info(data: dict) -> tuple[str, str, str, str]:
+    """Extract the channel name, ID, avatar thumbnail URL and subscriber count.
 
     :param data: Parsed ``ytInitialData`` dictionary.
-    :returns: A tuple of ``(channel_name, channel_id, channel_thumbnail_url)``.
-              Defaults to ``("Unknown", "", "")`` when metadata is missing.
+    :returns: A tuple of ``(channel_name, channel_id, channel_thumbnail_url, subscriber_count)``.
+              Defaults to ``("Unknown", "", "", "")`` when metadata is missing.
     """
     metadata = data.get("metadata", {}).get("channelMetadataRenderer", {})
     name = metadata.get("title", "Unknown")
     channel_id = metadata.get("externalId", "")
     avatars = metadata.get("avatar", {}).get("thumbnails", [])
     thumbnail_url = avatars[-1]["url"] if avatars else ""
-    return name, channel_id, thumbnail_url
+
+    # Subscriber count appears in the page header in two different layouts.
+    subscriber_count = ""
+    header = data.get("header", {})
+
+    # Classic layout: c4TabbedHeaderRenderer
+    c4 = header.get("c4TabbedHeaderRenderer", {})
+    sub_text = c4.get("subscriberCountText", {})
+    subscriber_count = sub_text.get("simpleText", "") or (
+        "".join(r.get("text", "") for r in sub_text.get("runs", []))
+    )
+
+    # Newer layout: pageHeaderRenderer → pageHeaderViewModel
+    if not subscriber_count:
+        rows = (
+            header.get("pageHeaderRenderer", {})
+            .get("content", {})
+            .get("pageHeaderViewModel", {})
+            .get("metadata", {})
+            .get("contentMetadataViewModel", {})
+            .get("metadataRows", [])
+        )
+        for row in rows:
+            for part in row.get("metadataParts", []):
+                text = part.get("text", {}).get("content", "")
+                if "subscriber" in text.lower():
+                    subscriber_count = text
+                    break
+            if subscriber_count:
+                break
+
+    return name, channel_id, thumbnail_url, subscriber_count
 
 
 def _get_overlay_style(video: dict) -> str | None:
@@ -576,7 +611,7 @@ def get_upcoming_streams(
             print(f"Warning: no ytInitialData found for @{handle}")
             continue
 
-        channel_name, channel_id, channel_thumb = _parse_channel_info(data)
+        channel_name, channel_id, channel_thumb, _ = _parse_channel_info(data)
         tab = _find_streams_tab(data)
         if tab is None:
             continue
