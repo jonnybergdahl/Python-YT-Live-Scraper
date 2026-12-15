@@ -236,6 +236,45 @@ def _make_yt_data_with_c4_subscriber(sub_text: str | None = None, sub_runs: list
     }
 
 
+def _icon(name: str) -> dict:
+    """Build an icon image source as YouTube nests it."""
+    return {
+        "sources": [
+            {"customImageSource": {"youtubeIconSource": {"clientResource": {"icon": name}}}}
+        ]
+    }
+
+
+def _make_yt_data_with_icon_part(
+    content: str, leading_icon: str, attachments: list[tuple[int, str]]
+) -> dict:
+    """Build ytInitialData whose counts are labelled with icons, not words.
+
+    :param content: The part's text, numbers only (e.g. ``"289229"``).
+    :param leading_icon: Icon name before the first number.
+    :param attachments: ``(startIndex, icon name)`` for each icon after it.
+    """
+    data = _make_yt_data_with_page_header_subscriber("@TestChannel")
+    rows = data["header"]["pageHeaderRenderer"]["content"]["pageHeaderViewModel"][
+        "metadata"]["contentMetadataViewModel"]["metadataRows"]
+    rows[0]["metadataParts"].append({
+        "text": {
+            "content": content,
+            "attachmentRuns": [
+                {
+                    "startIndex": index,
+                    "length": 0,
+                    "element": {"type": {"imageType": {"image": _icon(name)}}},
+                }
+                for index, name in attachments
+            ],
+        },
+        "leadingIcon": {"height": 12, "width": 12, "ytIcon": _icon(leading_icon)},
+        "accessibilityLabel": "accessibility text, not used",
+    })
+    return data
+
+
 def _make_yt_data_with_page_header_subscriber(sub_text: str) -> dict:
     """Build minimal ytInitialData with a pageHeaderRenderer subscriber count.
 
@@ -409,6 +448,44 @@ class TestParseChannelInfo:
         _, _, _, sub = _parse_channel_info(data)
         assert sub == ""
 
+    # --- icon layout: counts labelled with icons instead of words ---
+
+    def test_icon_layout_splits_subscribers_from_videos(self):
+        # As served on 2026-12-15 for @SwedishViking1991: 289 subscribers and
+        # 229 videos render as "289229" with a person and a video icon.
+        data = _make_yt_data_with_icon_part(
+            "289229", leading_icon="YTICON_OUTLINE_PERSON2_S24",
+            attachments=[(3, "YTICON_OUTLINE_VIDEO_S24")],
+        )
+        _, _, _, sub = _parse_channel_info(data)
+        assert sub == "289"
+        assert _parse_subscriber_count(sub) == 289
+
+    def test_icon_layout_abbreviated_count(self):
+        data = _make_yt_data_with_icon_part(
+            "1.2M4.5K", leading_icon="YTICON_OUTLINE_PERSON2_S24",
+            attachments=[(4, "YTICON_OUTLINE_VIDEO_S24")],
+        )
+        _, _, _, sub = _parse_channel_info(data)
+        assert _parse_subscriber_count(sub) == 1_200_000
+
+    def test_icon_layout_person_icon_second(self):
+        data = _make_yt_data_with_icon_part(
+            "229289", leading_icon="YTICON_OUTLINE_VIDEO_S24",
+            attachments=[(3, "YTICON_OUTLINE_PERSON2_S24")],
+        )
+        _, _, _, sub = _parse_channel_info(data)
+        assert sub == "289"
+
+    def test_icon_layout_without_person_icon_returns_empty(self):
+        # Hidden subscriber count: only the video count, with a video icon.
+        # The bare number must not be taken for the subscriber count.
+        data = _make_yt_data_with_icon_part(
+            "229", leading_icon="YTICON_OUTLINE_VIDEO_S24", attachments=[],
+        )
+        _, _, _, sub = _parse_channel_info(data)
+        assert sub == ""
+
     # --- c4 takes precedence over pageHeaderRenderer ---
 
     def test_c4_takes_precedence_over_page_header(self):
@@ -455,6 +532,16 @@ class TestGetChannelInfo:
         assert info.name == "Jonny Bergdahl"
         assert info.channel_id == "UC_JONNY"
         assert info.thumbnail_url == "https://yt3.googleusercontent.com/jonny"
+
+    def test_icon_layout_subscriber_count(self):
+        data = _make_yt_data_with_icon_part(
+            "289229", leading_icon="YTICON_OUTLINE_PERSON2_S24",
+            attachments=[(3, "YTICON_OUTLINE_VIDEO_S24")],
+        )
+        with self._patch_get(data):
+            info = get_channel_info("SwedishViking1991")
+        assert info is not None
+        assert info.subscriber_count == 289
 
     @pytest.mark.integration
     def test_real_jonnybergdahl_subscriber_count(self):

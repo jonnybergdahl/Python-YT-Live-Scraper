@@ -319,6 +319,14 @@ def _parse_channel_info(data: dict) -> tuple[str, str, str, str]:
         )
         for row in rows:
             for part in row.get("metadataParts", []):
+                if _is_icon_part(part):
+                    # Icon layout: the counts carry icons instead of words, so
+                    # the text alone runs them together ("289229"). Take the
+                    # segment after the person icon, if there is one.
+                    subscriber_count = _icon_part_subscriber_text(part)
+                    if subscriber_count:
+                        break
+                    continue
                 text = part.get("text", {}).get("content", "")
                 if "subscriber" in text.lower():
                     subscriber_count = text
@@ -337,6 +345,67 @@ def _parse_channel_info(data: dict) -> tuple[str, str, str, str]:
                 break
 
     return name, channel_id, thumbnail_url, subscriber_count
+
+
+def _find_icon_name(obj: object) -> str | None:
+    """Return the first YouTube icon name (``"YTICON_..."``) found in ``obj``.
+
+    :param obj: Part of ``ytInitialData`` holding an icon, e.g. a
+                ``leadingIcon`` or an attachment run's ``element``.
+    :returns: The icon name, or ``None`` if ``obj`` holds no icon.
+    """
+    if isinstance(obj, dict):
+        icon = obj.get("icon")
+        if isinstance(icon, str) and icon.startswith("YTICON_"):
+            return icon
+        values = obj.values()
+    elif isinstance(obj, list):
+        values = obj
+    else:
+        return None
+    for value in values:
+        found = _find_icon_name(value)
+        if found:
+            return found
+    return None
+
+
+def _is_icon_part(part: dict) -> bool:
+    """Return whether a header metadata part labels its counts with icons.
+
+    :param part: One entry of a ``metadataParts`` list.
+    """
+    return "leadingIcon" in part or bool(
+        part.get("text", {}).get("attachmentRuns")
+    )
+
+
+def _icon_part_subscriber_text(part: dict) -> str:
+    """Extract the subscriber count from a metadata part that uses icons.
+
+    In this layout the text holds only the numbers, e.g. ``"289229"`` for
+    289 subscribers and 229 videos. The ``leadingIcon`` labels the first
+    number and each attachment run inserts an icon before the next one at its
+    ``startIndex``. The subscriber count is the segment after the person icon.
+
+    :param part: One entry of a ``metadataParts`` list.
+    :returns: The subscriber count text (e.g. ``"289"`` or ``"1.2M"``), or
+              ``""`` if the part has no person icon (e.g. a hidden count).
+    """
+    text = part.get("text", {})
+    content = text.get("content", "")
+    runs = sorted(
+        (r for r in text.get("attachmentRuns", []) if isinstance(r.get("startIndex"), int)),
+        key=lambda r: r["startIndex"],
+    )
+    bounds = [0] + [r["startIndex"] for r in runs] + [len(content)]
+    icons = [_find_icon_name(part.get("leadingIcon"))] + [
+        _find_icon_name(r.get("element")) for r in runs
+    ]
+    for i, icon in enumerate(icons):
+        if icon and "PERSON" in icon:
+            return content[bounds[i]:bounds[i + 1]].strip()
+    return ""
 
 
 def _get_overlay_style(video: dict) -> str | None:
